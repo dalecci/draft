@@ -1194,6 +1194,49 @@
   }
   .rating-row .rclr:hover { color: var(--text); border-color: var(--border-strong); }
 
+  /* ---------- Whiteboard ---------- */
+  .wb-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 10px 12px; margin-bottom: 10px;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border);
+    border-radius: 12px; position: sticky; top: 0; z-index: 10;
+    backdrop-filter: blur(6px);
+  }
+  .wb-colors, .wb-sizes { display: flex; gap: 6px; align-items: center; }
+  .wb-color {
+    width: 30px; height: 30px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.15);
+    cursor: pointer; padding: 0; transition: transform 0.1s;
+  }
+  .wb-color.active { border-color: var(--gold); transform: scale(1.15); box-shadow: 0 0 10px var(--gold-glow); }
+  .wb-color:hover { transform: scale(1.1); }
+  .wb-size {
+    width: 34px; height: 34px; border-radius: 8px;
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border);
+    color: var(--ink); cursor: pointer; display: inline-flex;
+    align-items: center; justify-content: center;
+  }
+  .wb-size.active { background: rgba(212,175,55,0.15); border-color: var(--gold); color: var(--gold-2); }
+  .wb-size .dot { display: inline-block; border-radius: 50%; background: currentColor; }
+  .wb-tool-sep { width: 1px; height: 24px; background: var(--border); margin: 0 4px; }
+  .wb-stage {
+    position: relative; width: 100%;
+    padding-bottom: 53.19%; /* 500/940 = 0.5319 to match court aspect */
+    background: linear-gradient(180deg, #b78b3a, #8f6a26 60%, #6f5020);
+    border-radius: 14px; overflow: hidden;
+    box-shadow: var(--shadow-lg);
+    touch-action: none;
+  }
+  .wb-court-svg, .wb-canvas {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+  }
+  .wb-canvas { touch-action: none; cursor: crosshair; -webkit-user-select: none; user-select: none; }
+  .wb-empty-hint {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: rgba(255,255,255,0.35); font-size: 14px; letter-spacing: 0.22em;
+    text-transform: uppercase; pointer-events: none; text-align: center;
+  }
+
   /* ---------- Print (Lineup tool) ---------- */
   @media print {
     @page { size: letter portrait; margin: 0.4in; }
@@ -1279,6 +1322,7 @@
     <a class="nav-btn" href="/">Plays</a>
     <button class="nav-btn" id="nav-lineup">Lineup Tool</button>
     <button class="nav-btn" id="nav-smart">Smart Lineup</button>
+    <button class="nav-btn" id="nav-whiteboard">Whiteboard</button>
   </header>
 
   <div id="toast-root"></div>
@@ -2117,6 +2161,7 @@ function render() {
   else if (state.view === 'workout') renderWorkout(root);
   else if (state.view === 'lineup') renderLineup(root);
   else if (state.view === 'smart-lineup') renderSmartLineup(root);
+  else if (state.view === 'whiteboard') renderWhiteboard(root);
   else if (state.view === 'ratings') renderRatings(root);
 }
 
@@ -3970,6 +4015,285 @@ function openSmartPartnerModal(q, slot) {
   openModal(body);
 }
 
+/* ============================================================
+   WHITEBOARD — iPad-friendly free-draw over a full court.
+   Offline; strokes persist to localStorage. Colors + sizes +
+   undo last stroke + clear all.
+   ============================================================ */
+const WB_STROKES_KEY = 'hoops-wb-strokes-v1';
+const WB_COLOR_KEY = 'hoops-wb-color';
+const WB_WIDTH_KEY = 'hoops-wb-width';
+const WB_COLORS = [
+  { name: 'White',  v: '#ffffff' },
+  { name: 'Black',  v: '#111111' },
+  { name: 'Red',    v: '#e03131' },
+  { name: 'Blue',   v: '#1c7ed6' },
+  { name: 'Green',  v: '#37b24d' },
+  { name: 'Orange', v: '#f08c00' },
+  { name: 'Yellow', v: '#fcc419' },
+  { name: 'Purple', v: '#ae3ec9' },
+];
+const WB_SIZES = [3, 6, 10, 16];
+const WB_CANVAS_W = 1880;
+const WB_CANVAS_H = 1000;
+
+function wbLoadStrokes() {
+  try { return JSON.parse(lsGet(WB_STROKES_KEY) || '[]') || []; } catch (e) { return []; }
+}
+function wbSaveStrokes(strokes) { lsSet(WB_STROKES_KEY, JSON.stringify(strokes)); }
+
+function buildFullCourtSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 940 500');
+  svg.setAttribute('class', 'wb-court-svg');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  const line = (d, w = 3) => {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('stroke', 'rgba(15,12,6,0.82)');
+    p.setAttribute('stroke-width', String(w));
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    return p;
+  };
+  // Outer boundary
+  svg.appendChild(line('M 5 5 L 935 5 L 935 495 L 5 495 Z', 4));
+  // Half-court line
+  svg.appendChild(line('M 470 5 L 470 495'));
+  // Center circle (outer + inner)
+  const cc = document.createElementNS(ns, 'circle');
+  cc.setAttribute('cx', '470'); cc.setAttribute('cy', '250'); cc.setAttribute('r', '60');
+  cc.setAttribute('fill', 'none'); cc.setAttribute('stroke', 'rgba(15,12,6,0.82)');
+  cc.setAttribute('stroke-width', '3');
+  svg.appendChild(cc);
+  const cc2 = document.createElementNS(ns, 'circle');
+  cc2.setAttribute('cx', '470'); cc2.setAttribute('cy', '250'); cc2.setAttribute('r', '20');
+  cc2.setAttribute('fill', 'none'); cc2.setAttribute('stroke', 'rgba(15,12,6,0.82)');
+  cc2.setAttribute('stroke-width', '3');
+  svg.appendChild(cc2);
+
+  // LEFT END (basket at x=53, y=250)
+  // Three-point arc + corner segments
+  svg.appendChild(line('M 5 30 L 142 30 A 237.5 237.5 0 0 1 142 470 L 5 470'));
+  // Key (lane): baseline to free-throw line
+  svg.appendChild(line('M 5 170 L 190 170 L 190 330 L 5 330'));
+  // Free throw circle (front half solid, back half dashed)
+  svg.appendChild(line('M 190 190 A 60 60 0 0 0 190 310'));
+  const ftL = line('M 190 190 A 60 60 0 0 1 190 310');
+  ftL.setAttribute('stroke-dasharray', '8 8');
+  svg.appendChild(ftL);
+  // Restricted area
+  svg.appendChild(line('M 53 210 A 40 40 0 0 1 53 290'));
+  // Backboard
+  svg.appendChild(line('M 45 220 L 45 280', 5));
+  // Rim
+  const hoopL = document.createElementNS(ns, 'circle');
+  hoopL.setAttribute('cx', '53'); hoopL.setAttribute('cy', '250');
+  hoopL.setAttribute('r', '9'); hoopL.setAttribute('fill', 'none');
+  hoopL.setAttribute('stroke', '#d83a2c'); hoopL.setAttribute('stroke-width', '3');
+  svg.appendChild(hoopL);
+
+  // RIGHT END (basket at x=887, y=250) — mirror of left
+  svg.appendChild(line('M 935 30 L 798 30 A 237.5 237.5 0 0 0 798 470 L 935 470'));
+  svg.appendChild(line('M 935 170 L 750 170 L 750 330 L 935 330'));
+  svg.appendChild(line('M 750 190 A 60 60 0 0 1 750 310'));
+  const ftR = line('M 750 190 A 60 60 0 0 0 750 310');
+  ftR.setAttribute('stroke-dasharray', '8 8');
+  svg.appendChild(ftR);
+  svg.appendChild(line('M 887 210 A 40 40 0 0 0 887 290'));
+  svg.appendChild(line('M 895 220 L 895 280', 5));
+  const hoopR = document.createElementNS(ns, 'circle');
+  hoopR.setAttribute('cx', '887'); hoopR.setAttribute('cy', '250');
+  hoopR.setAttribute('r', '9'); hoopR.setAttribute('fill', 'none');
+  hoopR.setAttribute('stroke', '#d83a2c'); hoopR.setAttribute('stroke-width', '3');
+  svg.appendChild(hoopR);
+
+  return svg;
+}
+
+function renderWhiteboard(root) {
+  const wrap = el('div');
+  wrap.append(el('div', { class: 'game-header' },
+    el('button', { class: 'iconbtn', onclick: () => { state.view = 'home'; render(); } }, '←'),
+    el('h2', { style: 'margin:0' }, 'Whiteboard'),
+  ));
+  wrap.append(el('div', { class: 'lu-hint' },
+    'Draw plays on the court. Works offline. Strokes save automatically.'
+  ));
+
+  const strokes = wbLoadStrokes();
+  let currentColor = lsGet(WB_COLOR_KEY) || WB_COLORS[2].v; // Red default
+  let currentWidth = parseInt(lsGet(WB_WIDTH_KEY) || '6', 10);
+  let activeStroke = null;
+
+  // ---------- Toolbar ----------
+  const toolbar = el('div', { class: 'wb-toolbar' });
+
+  const colorsRow = el('div', { class: 'wb-colors' });
+  for (const c of WB_COLORS) {
+    const btn = document.createElement('button');
+    btn.className = 'wb-color' + (c.v === currentColor ? ' active' : '');
+    btn.style.background = c.v;
+    btn.title = c.name;
+    btn.onclick = () => {
+      currentColor = c.v;
+      lsSet(WB_COLOR_KEY, c.v);
+      colorsRow.querySelectorAll('.wb-color').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+    };
+    colorsRow.append(btn);
+  }
+  toolbar.append(colorsRow);
+  toolbar.append(el('div', { class: 'wb-tool-sep' }));
+
+  const sizesRow = el('div', { class: 'wb-sizes' });
+  for (const w of WB_SIZES) {
+    const btn = document.createElement('button');
+    btn.className = 'wb-size' + (w === currentWidth ? ' active' : '');
+    btn.title = `Size ${w}`;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const d = Math.max(4, Math.min(20, w + 2));
+    dot.style.width = d + 'px';
+    dot.style.height = d + 'px';
+    btn.append(dot);
+    btn.onclick = () => {
+      currentWidth = w;
+      lsSet(WB_WIDTH_KEY, String(w));
+      sizesRow.querySelectorAll('.wb-size').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+    };
+    sizesRow.append(btn);
+  }
+  toolbar.append(sizesRow);
+  toolbar.append(el('div', { class: 'wb-tool-sep' }));
+
+  toolbar.append(el('button', { class: 'nav-btn', onclick: () => {
+    if (strokes.length === 0) return toast('Nothing to undo');
+    strokes.pop();
+    wbSaveStrokes(strokes);
+    redraw();
+  }}, '↶ Undo last'));
+  toolbar.append(el('button', { class: 'nav-btn', onclick: () => {
+    if (strokes.length === 0) return;
+    if (!confirm('Erase everything?')) return;
+    strokes.length = 0;
+    wbSaveStrokes(strokes);
+    redraw();
+  }}, '🗑 Erase all'));
+  wrap.append(toolbar);
+
+  // ---------- Stage: court SVG + canvas overlay ----------
+  const stage = el('div', { class: 'wb-stage' });
+  stage.append(buildFullCourtSvg());
+
+  const canvas = document.createElement('canvas');
+  canvas.className = 'wb-canvas';
+  canvas.width = WB_CANVAS_W;
+  canvas.height = WB_CANVAS_H;
+  stage.append(canvas);
+
+  const hintEl = el('div', { class: 'wb-empty-hint' }, 'Draw on the court');
+  if (strokes.length === 0) stage.append(hintEl);
+
+  wrap.append(stage);
+
+  const ctx = canvas.getContext('2d');
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  function drawStroke(s) {
+    if (!s.points || s.points.length === 0) return;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.width;
+    ctx.beginPath();
+    const p0 = s.points[0];
+    ctx.moveTo(p0.x, p0.y);
+    if (s.points.length === 1) {
+      ctx.lineTo(p0.x + 0.1, p0.y + 0.1);
+    } else {
+      for (let i = 1; i < s.points.length; i++) {
+        ctx.lineTo(s.points[i].x, s.points[i].y);
+      }
+    }
+    ctx.stroke();
+  }
+
+  function redraw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const s of strokes) drawStroke(s);
+    if (hintEl.parentNode) {
+      if (strokes.length > 0) hintEl.remove();
+    } else if (strokes.length === 0) {
+      stage.append(hintEl);
+    }
+  }
+  redraw();
+
+  function pointFromEvent(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = canvas.width / rect.width;
+    const sy = canvas.height / rect.height;
+    return {
+      x: (ev.clientX - rect.left) * sx,
+      y: (ev.clientY - rect.top) * sy,
+    };
+  }
+
+  // Scale pen width to canvas coordinates (match css scale to internal)
+  function penWidth() {
+    const rect = canvas.getBoundingClientRect();
+    const scale = canvas.width / Math.max(1, rect.width);
+    return currentWidth * scale;
+  }
+
+  function onDown(ev) {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    ev.preventDefault();
+    try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
+    const p = pointFromEvent(ev);
+    activeStroke = { color: currentColor, width: penWidth(), points: [p] };
+    strokes.push(activeStroke);
+    if (hintEl.parentNode) hintEl.remove();
+    // Dot
+    drawStroke(activeStroke);
+  }
+  function onMove(ev) {
+    if (!activeStroke) return;
+    ev.preventDefault();
+    // coalesced events = smoother strokes on iPad/Pencil
+    const events = (ev.getCoalescedEvents && ev.getCoalescedEvents().length)
+      ? ev.getCoalescedEvents() : [ev];
+    for (const e of events) {
+      const p = pointFromEvent(e);
+      const last = activeStroke.points[activeStroke.points.length - 1];
+      activeStroke.points.push(p);
+      ctx.strokeStyle = activeStroke.color;
+      ctx.lineWidth = activeStroke.width;
+      ctx.beginPath();
+      ctx.moveTo(last.x, last.y);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+  }
+  function onUp(ev) {
+    if (!activeStroke) return;
+    ev.preventDefault();
+    try { canvas.releasePointerCapture(ev.pointerId); } catch (e) {}
+    activeStroke = null;
+    wbSaveStrokes(strokes);
+  }
+  canvas.addEventListener('pointerdown', onDown);
+  canvas.addEventListener('pointermove', onMove);
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('pointerleave', (ev) => { if (activeStroke) onUp(ev); });
+
+  root.append(wrap);
+}
+
 // Dale's scouting-note-derived ratings for the 13-player roster.
 // Looked up by exact name match. Scale 1-10. One-click apply from Ratings view.
 const SUGGESTED_RATINGS = {
@@ -5407,6 +5731,7 @@ $('#nav-roster').onclick = () => { state.view = 'roster'; render(); };
 $('#nav-workout').onclick = () => { state.view = 'workout'; render(); };
 $('#nav-lineup').onclick = () => { state.view = 'lineup'; render(); };
 $('#nav-smart').onclick = () => { state.view = 'smart-lineup'; render(); };
+$('#nav-whiteboard').onclick = () => { state.view = 'whiteboard'; render(); };
 $('#nav-ratings').onclick = () => { state.view = 'ratings'; render(); };
 $('#sync-pill').onclick = () => openSyncCenter();
 
